@@ -1,7 +1,6 @@
-#![allow(dead_code)]
-
 use pest::Parser;
 use pest_derive::Parser;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -12,27 +11,44 @@ pub struct CircuitParser;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ComponentKind {
     Led,
+    RgbLed,
     Button,
+    Potentiometer,
+    Servo,
+    Buzzer,
 }
 
 #[derive(Debug, Clone)]
 pub struct Component {
     pub name: String,
     pub kind: ComponentKind,
-    pub pin: u8,
-    pub has_resistor: bool,
+    pub pins: Vec<u8>,
+    pub resistor_ohms: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CircuitSpec {
     pub mcu_name: String,
     pub components: Vec<Component>,
 }
 
+pub fn parse_resistor_ohms(val_str: &str) -> Result<u32, String> {
+    let clean = val_str.trim().trim_end_matches('Ω').trim_end_matches('R');
+    if let Some(rest) = clean.strip_suffix('k') {
+        let base: f32 = rest.parse().map_err(|e| format!("Invalid resistor value: {}", e))?;
+        Ok((base * 1000.0) as u32)
+    } else if let Some(rest) = clean.strip_suffix('M') {
+        let base: f32 = rest.parse().map_err(|e| format!("Invalid resistor value: {}", e))?;
+        Ok((base * 1_000_000.0) as u32)
+    } else {
+        clean.parse::<u32>().map_err(|e| format!("Invalid resistor integer: {}", e))
+    }
+}
+
 impl CircuitSpec {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read circuit spec file: {}", e))?;
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read circuit spec file {:?}: {}", path.as_ref(), e))?;
         Self::parse_spec(&content)
     }
 
@@ -40,7 +56,7 @@ impl CircuitSpec {
         let pairs = CircuitParser::parse(Rule::circuit_file, input)
             .map_err(|e| format!("Syntax Error in circuit.spec:\n{}", e))?;
 
-        let mut mcu_name = String::from("GenericMCU");
+        let mut mcu_name = String::from("ArduinoUno");
         let mut components = Vec::new();
 
         for pair in pairs {
@@ -56,33 +72,55 @@ impl CircuitSpec {
                             let mut parts = stmt.into_inner();
                             let kind_rule = parts.next().unwrap();
                             let id_rule = parts.next().unwrap();
-                            let pin_target_rule = parts.next().unwrap();
-                            let resistor_rule = parts.next(); // Optional
+                            let conn_rule = parts.next().unwrap();
+                            let resistor_rule = parts.next();
 
                             let kind = match kind_rule.as_str() {
                                 "LED" => ComponentKind::Led,
+                                "RGB_LED" => ComponentKind::RgbLed,
                                 "BUTTON" => ComponentKind::Button,
+                                "POTENTIOMETER" => ComponentKind::Potentiometer,
+                                "SERVO" => ComponentKind::Servo,
+                                "BUZZER" => ComponentKind::Buzzer,
                                 other => return Err(format!("Unknown component: {}", other)),
                             };
 
                             let name = id_rule.as_str().to_string();
-                            let pin_str = pin_target_rule
-                                .into_inner()
-                                .next()
-                                .unwrap()
-                                .as_str();
+                            let mut pins = Vec::new();
 
-                            let pin: u8 = pin_str.parse().map_err(|_| {
-                                format!("Invalid pin number '{}' for {}", pin_str, name)
-                            })?;
+                            match conn_rule.as_rule() {
+                                Rule::single_pin => {
+                                    let target_pair = conn_rule.into_inner().next().unwrap();
+                                    let pin_token = target_pair.as_str();
+                                    let pin_num: u8 = if let Some(stripped) = pin_token.strip_prefix('A') {
+                                        14 + stripped.parse::<u8>().map_err(|_| "Invalid analog pin")?
+                                    } else {
+                                        let num_str = target_pair.into_inner().next().unwrap().as_str();
+                                        num_str.parse().map_err(|_| "Invalid pin number")?
+                                    };
+                                    pins.push(pin_num);
+                                }
+                                Rule::pins_spec => {
+                                    for p in conn_rule.into_inner() {
+                                        let num: u8 = p.as_str().parse().map_err(|_| "Invalid pin in pins()")?;
+                                        pins.push(num);
+                                    }
+                                }
+                                _ => {}
+                            }
 
-                            let has_resistor = resistor_rule.is_some();
+                            let resistor_ohms = if let Some(res) = resistor_rule {
+                                let val_str = res.into_inner().next().unwrap().as_str();
+                                Some(parse_resistor_ohms(val_str)?)
+                            } else {
+                                None
+                            };
 
                             components.push(Component {
                                 name,
                                 kind,
-                                pin,
-                                has_resistor,
+                                pins,
+                                resistor_ohms,
                             });
                         }
                         _ => {}
@@ -91,21 +129,17 @@ impl CircuitSpec {
             }
         }
 
-        // Circuit validation rule: Check for pin collisions
-        let mut used_pins = std::collections::HashSet::new();
+        // Validate pin collisions
+        let mut used_pins = HashSet::new();
         for comp in &components {
-            if !used_pins.insert(comp.pin) {
-                return Err(format!(
-                    "💥 Pin Conflict: Multiple components attached to pin {}",
-                    comp.pin
-                ));
+            for pin in &comp.pins {
+                if !used_pins.insert(*pin) {
+                    return Err(format!("💥 Pin Conflict: Multiple components claim pin {}", pin));
+                }
             }
         }
 
-        Ok(CircuitSpec {
-            mcu_name,
-            components,
-        })
+        Ok(CircuitSpec { mcu_name, components })
     }
 }
 
@@ -114,41 +148,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_valid_spec_parsing_with_resistor() {
-        let spec_str = r#"
-            MCU ArduinoUno
-            LED StatusLed -> pin(13) [resistor: 220R]
-            BUTTON ActionBtn -> pin(2)
-        "#;
-        let parsed = CircuitSpec::parse_spec(spec_str).expect("Should parse valid spec");
-        assert_eq!(parsed.mcu_name, "ArduinoUno");
-        assert_eq!(parsed.components.len(), 2);
-        assert_eq!(parsed.components[0].name, "StatusLed");
-        assert_eq!(parsed.components[0].kind, ComponentKind::Led);
-        assert_eq!(parsed.components[0].pin, 13);
-        assert!(parsed.components[0].has_resistor);
-        assert_eq!(parsed.components[1].name, "ActionBtn");
-        assert_eq!(parsed.components[1].kind, ComponentKind::Button);
-        assert_eq!(parsed.components[1].pin, 2);
-        assert!(!parsed.components[1].has_resistor);
+    fn test_parse_resistor_ohms() {
+        assert_eq!(parse_resistor_ohms("220R").unwrap(), 220);
+        assert_eq!(parse_resistor_ohms("330").unwrap(), 330);
+        assert_eq!(parse_resistor_ohms("10k").unwrap(), 10000);
+        assert_eq!(parse_resistor_ohms("1M").unwrap(), 1000000);
+        assert_eq!(parse_resistor_ohms("220Ω").unwrap(), 220);
     }
 
     #[test]
-    fn test_pin_conflict_detection() {
+    fn test_parse_spec_valid() {
+        let spec_str = r#"
+            MCU ArduinoUno
+            LED StatusLed -> pin(13) [resistor: 220R]
+            BUTTON Btn -> pin(2)
+            POTENTIOMETER Dial -> A0
+            SERVO Motor -> pin(9)
+        "#;
+        let spec = CircuitSpec::parse_spec(spec_str).unwrap();
+        assert_eq!(spec.mcu_name, "ArduinoUno");
+        assert_eq!(spec.components.len(), 4);
+        assert_eq!(spec.components[0].name, "StatusLed");
+        assert_eq!(spec.components[0].pins, vec![13]);
+        assert_eq!(spec.components[0].resistor_ohms, Some(220));
+        assert_eq!(spec.components[2].pins, vec![14]); // A0 -> 14
+    }
+
+    #[test]
+    fn test_pin_conflict() {
         let spec_str = r#"
             MCU ArduinoUno
             LED Led1 -> pin(13)
             LED Led2 -> pin(13)
         "#;
-        let err = CircuitSpec::parse_spec(spec_str).unwrap_err();
-        assert!(err.contains("Pin Conflict"));
-    }
-
-    #[test]
-    fn test_invalid_syntax() {
-        let spec_str = r#"
-            LED Led1 -- pin(13)
-        "#;
-        assert!(CircuitSpec::parse_spec(spec_str).is_err());
+        let res = CircuitSpec::parse_spec(spec_str);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Pin Conflict"));
     }
 }

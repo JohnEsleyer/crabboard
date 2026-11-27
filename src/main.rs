@@ -2,100 +2,132 @@ mod circuit;
 mod components;
 mod core;
 mod ffi;
+mod tui;
 
-use circuit::CircuitSpec;
-use components::{PhysicsResult, VirtualButton, VirtualLed};
+use circuit::{CircuitSpec, ComponentKind};
+use clap::Parser;
+use components::{PhysicsResult, VirtualButton, VirtualLed, VirtualPotentiometer, VirtualServo};
 use core::VirtualMcu;
-use ffi::{loop_sketch, setup, GLOBAL_MCU};
-
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
-    terminal::{disable_raw_mode, enable_raw_mode},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::Write;
+use ffi::{loop_sketch, setup, GLOBAL_MCU};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::io::stdout;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Parser, Debug)]
+#[command(author, version, about = "CrabBoard Virtual Arduino Engine", long_about = None)]
+struct Args {
+    #[arg(short, long, default_value = "circuit.spec")]
+    circuit: String,
+
+    #[arg(long, default_value_t = false)]
+    headless: bool,
+
+    #[arg(long, default_value_t = 0)]
+    max_ticks: u64,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let spec = CircuitSpec::load_from_file("circuit.spec").expect("Failed to load spec");
+    let args = Args::parse();
+    let spec =
+        CircuitSpec::load_from_file(&args.circuit).expect("Failed to load circuit specification");
 
-    let led_comp = spec
-        .components
-        .iter()
-        .find(|c| c.kind == circuit::ComponentKind::Led)
-        .cloned()
-        .unwrap_or(circuit::Component {
-            name: "StatusLed".into(),
-            kind: circuit::ComponentKind::Led,
-            pin: 13,
-            has_resistor: true,
-        });
+    // Populate component collections from spec
+    let mut leds: Vec<VirtualLed> = Vec::new();
+    let mut buttons: Vec<VirtualButton> = Vec::new();
+    let mut pots: Vec<VirtualPotentiometer> = Vec::new();
+    let mut servos: Vec<VirtualServo> = Vec::new();
 
-    let btn_comp = spec
-        .components
-        .iter()
-        .find(|c| c.kind == circuit::ComponentKind::Button)
-        .cloned()
-        .unwrap_or(circuit::Component {
-            name: "ActionBtn".into(),
-            kind: circuit::ComponentKind::Button,
-            pin: 2,
-            has_resistor: false,
-        });
+    for comp in &spec.components {
+        match comp.kind {
+            ComponentKind::Led => {
+                leds.push(VirtualLed::new(
+                    comp.name.clone(),
+                    comp.pins[0],
+                    comp.resistor_ohms,
+                ));
+            }
+            ComponentKind::Button => {
+                buttons.push(VirtualButton::new(comp.name.clone(), comp.pins[0]));
+            }
+            ComponentKind::Potentiometer => {
+                pots.push(VirtualPotentiometer::new(comp.name.clone(), comp.pins[0]));
+            }
+            ComponentKind::Servo => {
+                servos.push(VirtualServo::new(comp.name.clone(), comp.pins[0]));
+            }
+            _ => {}
+        }
+    }
 
-    let led_pin = led_comp.pin;
-    let button_pin = btn_comp.pin;
+    let leds_arc = Arc::new(Mutex::new(leds));
+    let last_warning = Arc::new(Mutex::new(None::<String>));
 
-    let led = Arc::new(Mutex::new(VirtualLed::new(
-        led_comp.name,
-        led_pin,
-        led_comp.has_resistor,
-    )));
-    let button = Arc::new(Mutex::new(VirtualButton::new(
-        btn_comp.name,
-        button_pin,
-    )));
-
-    // 1. Initialize Virtual MCU
+    // Initialize Virtual MCU
     let mut mcu = VirtualMcu::new();
 
-    // Hook LED state change & physics simulation
-    let led_clone = Arc::clone(&led);
-    let failure_msg = Arc::new(Mutex::new(None::<String>));
-    let failure_msg_clone = Arc::clone(&failure_msg);
+    let leds_hook = Arc::clone(&leds_arc);
+    let warn_hook = Arc::clone(&last_warning);
 
-    mcu.subscribe(move |event| {
-        if let core::SimulationEvent::PinStateChanged { pin, state } = event {
-            let mut l = led_clone.lock().unwrap();
-            if l.pin == *pin {
-                match l.on_pin_changed(*state) {
-                    PhysicsResult::BurnedOut { reason } => {
-                        let mut f = failure_msg_clone.lock().unwrap();
-                        if f.is_none() {
-                            *f = Some(reason);
+    // Wire physics simulation callbacks.
+    // The subscriber receives `(&mut VirtualMcu, &SimulationEvent)` and can call
+    // m.update_pin_current() directly — no re-entrant GLOBAL_MCU lock needed.
+    mcu.subscribe(move |m, evt| match evt {
+        core::SimulationEvent::PinStateChanged { pin, state } => {
+            let mut list = leds_hook.lock().unwrap();
+            for led in list.iter_mut() {
+                if led.pin == *pin {
+                    match led.evaluate(*state, 0) {
+                        PhysicsResult::BurnedOut { reason } => {
+                            *warn_hook.lock().unwrap() = Some(reason);
+                        }
+                        PhysicsResult::Nominal { current_draw_ma } => {
+                            m.update_pin_current(*pin, current_draw_ma);
                         }
                     }
-                    PhysicsResult::Nominal { .. } => {}
                 }
             }
         }
+        core::SimulationEvent::PwmChanged { pin, duty } => {
+            let mut list = leds_hook.lock().unwrap();
+            for led in list.iter_mut() {
+                if led.pin == *pin {
+                    match led.evaluate(core::PinState::High, *duty) {
+                        PhysicsResult::BurnedOut { reason } => {
+                            *warn_hook.lock().unwrap() = Some(reason);
+                        }
+                        PhysicsResult::Nominal { current_draw_ma } => {
+                            m.update_pin_current(*pin, current_draw_ma);
+                        }
+                    }
+                }
+            }
+        }
+        core::SimulationEvent::BrownoutTriggered { total_ma } => {
+            *warn_hook.lock().unwrap() = Some(format!(
+                "💥 BROWNOUT! Drawn: {}mA (Exceeded 200mA ATmega328P thermal budget).",
+                total_ma
+            ));
+        }
+        _ => {}
     });
 
-    // Share MCU with C++ FFI
     *GLOBAL_MCU.lock().unwrap() = Some(mcu);
 
-    enable_raw_mode()?;
-    print!("{}[2J", 27 as char);
-
-    let running = Arc::new(Mutex::new(true));
-
-    // --- Execute C++ Arduino Setup ---
+    // Call sketch setup()
     unsafe {
         setup();
     }
 
-    // --- THREAD 1: Runs C++ loop_sketch() continuously ---
+    let running = Arc::new(Mutex::new(true));
     let running_firmware = Arc::clone(&running);
+
+    // C++ Firmware Execution Thread
     let firmware_handle = std::thread::spawn(move || {
         while *running_firmware.lock().unwrap() {
             unsafe {
@@ -104,29 +136,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // --- THREAD 2: User Keyboard & Terminal View ---
-    println!("🦀 CrabBoard Running Native C++ Firmware with Heuristic Physics!");
-    println!("Controls: [SPACE] = Hold/Release Button | [Q] = Exit\n\r");
+    // Headless mode for CI/testing
+    if args.headless {
+        let mut ticks = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            ticks += 1;
+            if args.max_ticks > 0 && ticks >= args.max_ticks {
+                break;
+            }
+        }
+        *running.lock().unwrap() = false;
+        firmware_handle.join().unwrap();
+        return Ok(());
+    }
 
-    let mut btn_pressed = false;
+    // Terminal Initialisation — alternate screen, raw mode
+    enable_raw_mode()?;
+    let mut stdout = stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
 
+    let mut state = tui::TuiState {
+        pot_pos: 0.5,
+        btn_pressed: false,
+        active_warning: None,
+    };
+
+    // Update servo angles from PWM before each frame
     while *running.lock().unwrap() {
-        if let Some(msg) = failure_msg.lock().unwrap().take() {
-            println!("\r\n💥 CRITICAL HEURISTIC FAILURE:\r\n{}\r\n", msg);
+        if let Some(w) = last_warning.lock().unwrap().take() {
+            state.active_warning = Some(w);
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        // Update servo angles from live PWM values
+        if let Ok(guard) = GLOBAL_MCU.lock() {
+            if let Some(mcu_ref) = guard.as_ref() {
+                for servo in servos.iter_mut() {
+                    let pwm_val = *mcu_ref.pin_pwm.get(&servo.pin).unwrap_or(&0);
+                    servo.update_from_pwm(pwm_val);
+                }
+            }
+        }
+
+        // Draw Ratatui Frame
+        terminal.draw(|f| {
+            if let Ok(guard) = GLOBAL_MCU.lock() {
+                if let Some(mcu_ref) = guard.as_ref() {
+                    let leds_guard = leds_arc.lock().unwrap();
+                    tui::render_ui(f, mcu_ref, &leds_guard, &buttons, &pots, &servos, &state);
+                }
+            }
+        })?;
+
+        // Process Interactive Input
+        if event::poll(Duration::from_millis(30))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
                         KeyCode::Char(' ') => {
-                            btn_pressed = !btn_pressed;
-                            let new_pin_state = button.lock().unwrap().set_pressed(btn_pressed);
-
-                            // Update MCU state for C++ digitalRead()
-                            if let Ok(mut guard) = GLOBAL_MCU.lock() {
-                                if let Some(mcu) = guard.as_mut() {
-                                    mcu.set_external_pin_input(button_pin, new_pin_state);
+                            if let Some(first_btn) = buttons.first_mut() {
+                                let new_pin_state = first_btn.toggle();
+                                state.btn_pressed = first_btn.is_pressed;
+                                if let Ok(mut g) = GLOBAL_MCU.lock() {
+                                    if let Some(m) = g.as_mut() {
+                                        m.digital_write(first_btn.pin, new_pin_state);
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Left => {
+                            state.pot_pos = (state.pot_pos - 0.05).clamp(0.0, 1.0);
+                            if let Some(first_pot) = pots.first_mut() {
+                                first_pot.set_wiper(state.pot_pos);
+                                if let Ok(mut g) = GLOBAL_MCU.lock() {
+                                    if let Some(m) = g.as_mut() {
+                                        m.set_analog_input(first_pot.pin, first_pot.adc_value());
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Right => {
+                            state.pot_pos = (state.pot_pos + 0.05).clamp(0.0, 1.0);
+                            if let Some(first_pot) = pots.first_mut() {
+                                first_pot.set_wiper(state.pot_pos);
+                                if let Ok(mut g) = GLOBAL_MCU.lock() {
+                                    if let Some(m) = g.as_mut() {
+                                        m.set_analog_input(first_pot.pin, first_pot.adc_value());
+                                    }
                                 }
                             }
                         }
@@ -138,35 +236,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-
-        let is_browned_out = GLOBAL_MCU
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|m| m.is_browned_out)
-            .unwrap_or(false);
-
-        let led_guard = led.lock().unwrap();
-        let led_symbol = if is_browned_out {
-            "⚡ [BROWNOUT - MCU HALTED]                             ".to_string()
-        } else if led_guard.is_burned_out {
-            "💥 [BURNED OUT]                                        ".to_string()
-        } else if led_guard.is_lit {
-            "🔴 [ON] (Drawing 20mA / Total: 20mA / 200mA limit)     ".to_string()
-        } else {
-            "⚪ [OFF] (Drawing 0mA / Total: 0mA / 200mA limit)      ".to_string()
-        };
-        let btn_symbol = if btn_pressed { "⬇️ [PRESSED]" } else { "⬆️ [OPEN]   " };
-
-        print!(
-            "\r[C++ RUNNING] Button (Pin {}): {}  |  LED (Pin {}): {}  ",
-            button_pin, btn_symbol, led_pin, led_symbol
-        );
-        std::io::stdout().flush().unwrap();
     }
 
     firmware_handle.join().unwrap();
+
+    // Clean Terminal Teardown
     disable_raw_mode()?;
-    println!("\n\r\n🦀 Clean exit.");
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    println!("🦀 CrabBoard Engine exited safely.");
     Ok(())
 }

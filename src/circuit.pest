@@ -2,18 +2,28 @@ WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 COMMENT    = _{ "//" ~ (!"\n" ~ ANY)* }
 
 ident = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
-pin_number = @{ ASCII_DIGIT+ }
-resistor_val = @{ ASCII_DIGIT+ ~ ("k" | "M" | "R")? }
+number = @{ ASCII_DIGIT+ }
+resistor_val = @{ ASCII_DIGIT+ ~ ("k" | "M" | "R" | "Ω")? }
 
-pin_target = { "pin(" ~ pin_number ~ ")" }
+pin_target = { ("pin(" ~ number ~ ")") | ("A" ~ ASCII_DIGIT) }
 
-// Syntax options:
-// LED RedLED -> pin(13) [resistor: 220R]
-// LED RedLED -> pin(13)
-component_type = { "LED" | "BUTTON" }
-resistor_spec  = { "[" ~ "resistor:" ~ resistor_val ~ "]" }
+component_type = {
+    "LED" |
+    "RGB_LED" |
+    "BUTTON" |
+    "POTENTIOMETER" |
+    "SERVO" |
+    "BUZZER"
+}
 
-component_decl = { component_type ~ ident ~ "->" ~ pin_target ~ resistor_spec? }
+resistor_spec = { "[" ~ "resistor:" ~ resistor_val ~ "]" }
+pins_spec     = { "-> pins(" ~ number ~ "," ~ number ~ "," ~ number ~ ")" }
+single_pin    = { "->" ~ pin_target }
+
+component_decl = {
+    component_type ~ ident ~ (pins_spec | single_pin) ~ resistor_spec?
+}
+
 mcu_decl = { "MCU" ~ ident }
 
 statement = { mcu_decl | component_decl }

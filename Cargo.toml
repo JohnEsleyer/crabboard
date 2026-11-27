@@ -1,13 +1,18 @@
 [package]
 name = "crabboard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+authors = ["CrabBoard Contributors"]
+description = "Interactive virtual Arduino MCU engine with C++ FFI, circuit DSL, and physical heuristic simulation."
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 pest = "2.7"
 pest_derive = "2.7"
-crossterm = "0.27"
+crossterm = "0.28"
+ratatui = "0.28"
 lazy_static = "1.4"
+clap = { version = "4.4", features = ["derive"] }
 
 [build-dependencies]
 cc = "1.0"
